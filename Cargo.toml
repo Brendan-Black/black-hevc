@@ -6,6 +6,9 @@ license = "MIT"
 repository = "https://github.com/Brendan-Black/black-hevc"
 description = "HEVC (H.265) keyframes from MP4 files, with no third-party dependencies"
 
+[package.metadata.black]
+version = "0.3.1"
+
 # rlib for Rust, cdylib for everything else (include/black_hevc.h).
 [lib]
 crate-type = ["rlib", "cdylib"]
@@ -13,9 +16,6 @@ crate-type = ["rlib", "cdylib"]
 # No third-party crates. black-png (and its black-zlib) are our own, pinned to a release tag.
 [dependencies]
 black-png = { git = "https://github.com/Brendan-Black/black-png", tag = "v0.1.0" }
-
-[package.metadata.black]
-version = "0.2.6"
 
 # black-rust: compiler and Clippy lints. Owned by cargo black; edit it in black-rust, not here.
 # Everything else is rustc's and Clippy's defaults, which `cargo black check` runs with -D warnings.
