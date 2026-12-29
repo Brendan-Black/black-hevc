@@ -22,8 +22,10 @@ placement), at full size and scaled.
 For other languages, `cargo build --release` also builds a C library (`black_hevc.dll`,
 `libblack_hevc.so`) declared in `include/black_hevc.h`: `black_hevc_still_file` writes the
 still to a PNG file, and `black_hevc_still` returns it in memory (given back with
-`black_hevc_free`). Each returns a status code and fills a caller's buffer with a message on
-failure; panics never cross into the caller. `examples/java/Still.java` calls it through
+`black_hevc_free`). The file is replaced whole or not at all: a full disk or a crash leaves the
+old one as it was. Its directory must allow new files for that; the header has the details.
+Each returns a status code and fills a caller's buffer with a message on failure; panics never
+cross into the caller. `examples/java/Still.java` calls it through
 Java's FFM API:
 
 ```sh

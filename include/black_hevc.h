@@ -20,7 +20,22 @@
 
 /* Write the still at `seconds` into `video` to `out` as a PNG fitting in `max` by
  * `max` pixels (0: full size), replacing any file there. The still is the last
- * keyframe at or before `seconds`, or the first keyframe if none is. */
+ * keyframe at or before `seconds`, or the first keyframe if none is.
+ *
+ * The file at `out` is replaced whole or not at all: the PNG is written to a new file
+ * beside it, named .black-hevc-*.tmp, flushed to the disk, and moved over it. On failure
+ * the old file is as it was, and the new one is removed. (A process killed midway can
+ * leave a .black-hevc-*.tmp behind. No later call uses it, so it can be deleted.)
+ *  - A symbolic link stays: the file it leads to is replaced, or made.
+ *  - A file that may not be written to is refused. Otherwise it keeps its permissions,
+ *    and its owner and group where the system allows it; on Windows it gets the access
+ *    list its directory gives new files. Its other hard links keep the old contents.
+ *  - On Windows, a file another program holds open without sharing deletion (as many
+ *    readers do) cannot be replaced until it is closed: BLACK_HEVC_IO.
+ *  - Its directory must allow a new file, and the move. If it does not, that is
+ *    BLACK_HEVC_IO, even if the file itself could be written to: writing over it could
+ *    lose it. black_hevc_still gives the PNG to write some other way.
+ *  - A pipe or a device is written to directly, and so is /dev/stdout, whatever it is. */
 int32_t black_hevc_still_file(const char *video, double seconds, uint32_t max,
                               const char *out, char *error, size_t error_cap);
 

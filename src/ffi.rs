@@ -12,6 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use crate::Error;
+use crate::replace::replace;
 use crate::still::still;
 
 /// It worked.
@@ -84,8 +85,15 @@ unsafe fn path<'a>(p: *const c_char, what: &str) -> Result<&'a Path, Failure> {
 	s.to_str().map(Path::new).map_err(|_| (ARGUMENT, format!("the {what} path isn't UTF-8")))
 }
 
+/// Put `png` in the file at `out`, whole or not at all.
+fn write_png(out: &Path, png: &[u8]) -> Result<(), Failure> {
+	replace(out, png).map_err(|e| (IO, format!("writing {} failed: {e}", out.display())))
+}
+
 /// Write the still at `seconds` into `video` (an MP4 file) to `out` as a PNG fitting in `max` by
-/// `max` pixels (0: full size), replacing any file there. See [`crate::still::still`].
+/// `max` pixels (0: full size), replacing any file there whole: on failure the old one is as it
+/// was. `include/black_hevc.h` says what happens to links,
+/// permissions, pipes and devices. For the still, see [`crate::still::still`].
 ///
 /// # Safety
 /// `video` and `out` are NUL-terminated UTF-8 paths; `error` is null or points to `error_cap`
@@ -96,7 +104,7 @@ pub unsafe extern "C" fn black_hevc_still_file(video: *const c_char, seconds: f6
 		// SAFETY: the caller's promise: both are null or strings that last for this call.
 		let (video, out) = unsafe { (path(video, VIDEO)?, path(out, "PNG")?) };
 		let png = still(video, seconds, max)?;
-		std::fs::write(out, png).map_err(|e| (IO, format!("writing {} failed: {e}", out.display())))
+		write_png(out, &png)
 	};
 	// SAFETY: the caller's promise about `error`, passed on.
 	unsafe { run(error, error_cap, write_still) }
@@ -188,6 +196,13 @@ mod tests {
 		#[expect(clippy::let_underscore_must_use, reason = "best-effort cleanup of a temporary folder; the test has already passed")]
 		let _ = std::fs::remove_dir_all(&dir);
 		unsafe { black_hevc_free(std::ptr::null_mut(), 0) };
+	}
+
+	#[test]
+	fn a_failed_write_names_the_callers_path() {
+		let out = std::env::temp_dir().join(format!("black-hevc-none-{}", std::process::id())).join("still.png");
+		let cause = std::fs::write(&out, b"a still").unwrap_err();
+		assert_eq!(write_png(&out, b"a still"), Err((IO, format!("writing {} failed: {cause}", out.display()))));
 	}
 
 	#[test]

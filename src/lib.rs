@@ -14,6 +14,7 @@ pub mod mp4;
 pub mod nal;
 pub mod params;
 pub mod picture;
+mod replace;
 pub mod slice;
 pub mod slice_data;
 pub mod still;
