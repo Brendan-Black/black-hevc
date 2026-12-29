@@ -103,6 +103,14 @@ cargo run --release --example decode -- video.mp4 out.yuv 20   # 20 keyframes as
 cargo run --release --example still -- video.mp4 240 still.png 320   # the still at 4:00
 ```
 
+The checks against ffmpeg build only for Windows, so on Linux `cargo black check` passes over them. Run it for
+Windows as well; it only checks, so it needs no Windows linker:
+
+```sh
+cargo black check
+CARGO_BUILD_TARGET=x86_64-pc-windows-msvc cargo black check
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

@@ -4,11 +4,15 @@
 
 #![cfg(windows)]
 
+use std::ffi::OsStr;
 use std::fs::File;
+use std::io::ErrorKind;
+use std::num::ParseIntError;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::str::FromStr;
 
-use black_hevc::mp4::{Video, nal_units};
+use black_hevc::mp4::{HevcConfig, Sample, Video, nal_units};
 use black_hevc::nal::NalHeader;
 use black_hevc::params::{ParamSets, Pps, Sps};
 use black_hevc::picture::{self, Picture};
@@ -25,23 +29,95 @@ fn have_ffmpeg() -> bool {
 	found
 }
 
-/// Make an 8-second test video with ffmpeg; `args` choose the codec and layout.
-fn make(name: &str, args: &[&str]) -> PathBuf {
-	let path = std::env::temp_dir().join(format!("black-hevc-{}-{name}.mp4", std::process::id()));
-	let out = Command::new("ffmpeg")
-		.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=192x108:rate=24", "-t", "8"])
-		.args(args)
-		.args(["-y".as_ref(), path.as_os_str()])
-		.output()
-		.unwrap();
-	assert!(out.status.success(), "ffmpeg failed on {name}: {}", String::from_utf8_lossy(&out.stderr));
-	path
+/// A new directory for one test's files, removed when the test ends, also by a panic. The tests
+/// run in parallel and encode the same cases, so what they write must not share a name.
+struct Scratch(PathBuf);
+
+impl Scratch {
+	fn new(test: &str) -> Scratch {
+		// A killed run leaves its directories, and Windows gives its process id out again.
+		for n in 0..1000 {
+			let dir = std::env::temp_dir().join(format!("black-hevc-{}-{test}-{n}", std::process::id()));
+			match std::fs::create_dir(&dir) {
+				Ok(()) => return Scratch(dir),
+				Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+				Err(e) => panic!("making {}: {e}", dir.display()),
+			}
+		}
+		panic!("a thousand directories of {test} are left in {}", std::env::temp_dir().display());
+	}
+
+	fn file(&self, name: &str) -> PathBuf {
+		self.0.join(name)
+	}
+}
+
+impl Drop for Scratch {
+	fn drop(&mut self) {
+		// Not a panic: during another one it would abort the run.
+		if let Err(e) = std::fs::remove_dir_all(&self.0) {
+			eprintln!("{} is left behind: {e}", self.0.display());
+		}
+	}
+}
+
+#[test]
+fn a_panic_removes_the_tests_directory() {
+	let mut made = PathBuf::new();
+	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let dir = Scratch::new("panic");
+		made.clone_from(&dir.0);
+		let _open = File::create(dir.file("video.mp4")).unwrap();
+		panic!("on purpose");
+	}));
+	assert!(result.is_err() && made.is_absolute());
+	assert!(!made.try_exists().unwrap(), "{} is still there", made.display());
+}
+
+/// Run ffmpeg or ffprobe to its end, whether it succeeds or not.
+fn output(command: &mut Command) -> Output {
+	command.output().unwrap_or_else(|e| panic!("running {command:?}: {e}"))
+}
+
+/// ffmpeg's moving test pattern, as the encoders get it.
+struct Pattern {
+	size: &'static str,
+	seconds: &'static str,
+	filter: Option<&'static str>,
+}
+
+/// Encode `pattern` with ffmpeg as `name`.mp4; `args` choose the codec and layout. `None` if
+/// the encoder failed and isn't `required`.
+fn encode(dir: &Scratch, name: &str, pattern: &Pattern, args: &[impl AsRef<OsStr>], required: bool) -> Option<PathBuf> {
+	let path = dir.file(&format!("{name}.mp4"));
+	let source = format!("testsrc2=size={}:rate=24", pattern.size);
+	let out = output(
+		Command::new("ffmpeg")
+			.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", &source, "-t", pattern.seconds])
+			.args(pattern.filter.map(|f| ["-vf", f]).iter().flatten())
+			.args(args)
+			.arg("-y")
+			.arg(&path),
+	);
+	if out.status.success() {
+		return Some(path);
+	}
+	let errors = String::from_utf8_lossy(&out.stderr);
+	assert!(!required, "ffmpeg failed on {name}: {errors}");
+	eprintln!("skipped {name}: {}", errors.lines().last().unwrap_or(""));
+	None
+}
+
+/// An 8-second test video, by an encoder that must be there.
+fn make(dir: &Scratch, name: &str, args: &[&str]) -> PathBuf {
+	let pattern = Pattern { size: "192x108", seconds: "8", filter: None };
+	encode(dir, name, &pattern, args, true).expect("encode fails itself when a required encoder does")
 }
 
 fn ffprobe(path: &Path, entries: &str) -> String {
-	let out = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "compact=p=0"]).arg(path).output().unwrap();
+	let out = output(Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "compact=p=0"]).arg(path));
 	assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
-	String::from_utf8(out.stdout).unwrap()
+	String::from_utf8(out.stdout).expect("ffprobe writes numbers and flags, which are ASCII")
 }
 
 /// The value of `key` in one line of ffprobe's `key=value|key=value` output.
@@ -49,16 +125,64 @@ fn field<'a>(line: &'a str, key: &str) -> &'a str {
 	line.split('|').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('=')).unwrap_or_else(|| panic!("no {key} in {line}"))
 }
 
+/// [`field`], as a number.
+fn number<T: FromStr<Err = ParseIntError>>(line: &str, key: &str) -> T {
+	field(line, key).parse().unwrap_or_else(|e| panic!("{key} in {line}: {e}"))
+}
+
+fn open(path: &Path) -> File {
+	File::open(path).unwrap_or_else(|e| panic!("opening {}: {e}", path.display()))
+}
+
+fn read_video(path: &Path) -> Video {
+	Video::read(&mut open(path)).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+}
+
+/// An HEVC video, open to read its frames, with the parameter sets from its index.
+struct Hevc {
+	file: File,
+	video: Video,
+	config: HevcConfig,
+	params: ParamSets,
+}
+
+impl Hevc {
+	fn open(path: &Path) -> Hevc {
+		let video = read_video(path);
+		let config = video.hevc().unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+		let mut params = ParamSets::new();
+		for nal in &config.nal_units {
+			add(&mut params, nal);
+		}
+		Hevc { file: open(path), video, config, params }
+	}
+}
+
+/// Keep a parameter set, from the index or sent with a frame.
+fn add(params: &mut ParamSets, nal: &[u8]) {
+	params.add(nal).unwrap_or_else(|e| panic!("a parameter set of ffmpeg's: {e}"));
+}
+
+fn frame(file: &mut File, sample: &Sample) -> Vec<u8> {
+	sample.read(file).unwrap_or_else(|e| panic!("reading the frame at {}: {e}", sample.offset))
+}
+
+fn units<'a>(frame: &'a [u8], config: &HevcConfig) -> Vec<&'a [u8]> {
+	nal_units(frame, config.length_size).unwrap_or_else(|e| panic!("a frame's NAL units: {e}"))
+}
+
+fn nal_header(nal: &[u8]) -> NalHeader {
+	NalHeader::parse(nal).unwrap_or_else(|e| panic!("a NAL unit's header: {e}"))
+}
+
 /// Compare every sample with ffprobe's packets, and return the video.
 fn check(path: &Path) -> Video {
-	let video = Video::read(&mut File::open(path).unwrap()).unwrap();
+	let video = read_video(path);
 	let time_base = ffprobe(path, "stream=time_base");
 	assert_eq!(field(time_base.trim(), "time_base"), format!("1/{}", video.timescale));
 	let packets = ffprobe(path, "packet=pts,dts,size,pos,flags");
-	let want: Vec<(u64, u32, i64, bool)> = packets
-		.lines()
-		.map(|p| (field(p, "pos").parse().unwrap(), field(p, "size").parse().unwrap(), field(p, "pts").parse().unwrap(), field(p, "flags").contains('K')))
-		.collect();
+	let want: Vec<(u64, u32, i64, bool)> =
+		packets.lines().map(|p| (number(p, "pos"), number(p, "size"), number(p, "pts"), field(p, "flags").contains('K'))).collect();
 	let got: Vec<(u64, u32, i64, bool)> = video.samples().iter().map(|s| (s.offset, s.size, s.time, s.keyframe)).collect();
 	assert!(want.len() > 100, "{} packets", want.len());
 	assert_eq!(got, want, "{}", path.display());
@@ -66,14 +190,13 @@ fn check(path: &Path) -> Video {
 }
 
 /// Each HEVC keyframe holds an IRAP picture (NAL unit types 16 to 23), and no other frame does.
-fn check_hevc_keyframes(path: &Path, video: &Video) {
-	let config = video.hevc().unwrap();
+fn check_hevc_keyframes(path: &Path) {
+	let Hevc { mut file, video, config, .. } = Hevc::open(path);
 	let types: Vec<u8> = config.nal_units.iter().map(|n| n[0] >> 1 & 0x3F).collect();
 	assert!(types.contains(&32) && types.contains(&33) && types.contains(&34), "VPS, SPS and PPS: {types:?}");
-	let mut file = File::open(path).unwrap();
 	for s in video.samples() {
-		let data = s.read(&mut file).unwrap();
-		let irap = nal_units(&data, config.length_size).unwrap().iter().any(|n| (16..=23).contains(&(n[0] >> 1 & 0x3F)));
+		let data = frame(&mut file, s);
+		let irap = units(&data, &config).iter().any(|n| (16..=23).contains(&(n[0] >> 1 & 0x3F)));
 		assert_eq!(irap, s.keyframe, "the frame at {}", s.offset);
 	}
 }
@@ -83,6 +206,7 @@ fn reads_what_ffmpeg_writes() {
 	if !have_ffmpeg() {
 		return;
 	}
+	let dir = Scratch::new("layouts");
 	let x265 = |params: &str| ["-c:v", "libx265", "-x265-params"].into_iter().map(String::from).chain([format!("log-level=error:{params}")]).collect::<Vec<_>>();
 	let cases: Vec<(&str, Vec<String>, &[&str])> = vec![
 		// Open GOPs (CRA keyframes) and B-frames, index at the end: like most films.
@@ -94,27 +218,24 @@ fn reads_what_ffmpeg_writes() {
 	];
 	for (name, codec, layout) in &cases {
 		let args: Vec<&str> = codec.iter().map(String::as_str).chain(layout.iter().copied()).collect();
-		let path = make(name, &args);
+		let path = make(&dir, name, &args);
 		let video = check(&path);
 		assert_eq!((video.width, video.height), (192, 108));
-		check_hevc_keyframes(&path, &video);
+		check_hevc_keyframes(&path);
 		let first_key = video.samples().iter().filter(|s| s.keyframe).map(|s| s.time).min().unwrap();
 		assert_eq!(video.keyframe_at(0.0).unwrap().time, first_key);
 		let k = video.keyframe_at(5.0).unwrap();
 		assert!(k.keyframe && k.time <= 5 * video.timescale as i64, "{name}: {k:?}");
-		let _ = std::fs::remove_file(&path);
 	}
 
 	// H.264: the samples read the same, but it isn't HEVC.
-	let path = make("h264", &["-c:v", "libx264", "-g", "40"]);
+	let path = make(&dir, "h264", &["-c:v", "libx264", "-g", "40"]);
 	let video = check(&path);
 	assert_eq!(&video.codec, b"avc1");
 	assert!(matches!(video.hevc(), Err(Error::Unsupported(_))));
-	let _ = std::fs::remove_file(&path);
 
-	let path = make("fragmented", &["-c:v", "libx265", "-x265-params", "log-level=error", "-movflags", "frag_keyframe+empty_moov"]);
+	let path = make(&dir, "fragmented", &["-c:v", "libx265", "-x265-params", "log-level=error", "-movflags", "frag_keyframe+empty_moov"]);
 	assert!(matches!(Video::read(&mut File::open(&path).unwrap()), Err(Error::Unsupported(_))));
-	let _ = std::fs::remove_file(&path);
 }
 
 /// Syntax elements as ffmpeg traces them: bit position, name, value.
@@ -123,13 +244,13 @@ type Trace = Vec<(usize, String, i64)>;
 /// What ffmpeg's `trace_headers` filter reads from the first `frames` frames, by section
 /// (such as "Sequence Parameter Set"): each syntax element's bit position, name and value.
 fn ffmpeg_trace(path: &Path, frames: usize) -> Vec<(String, Trace)> {
-	let out = Command::new("ffmpeg")
-		.args(["-hide_banner", "-nostdin", "-i"])
-		.arg(path)
-		.args(["-map", "0:v", "-c", "copy", "-frames:v", &frames.min(1 << 30).to_string()])
-		.args(["-bsf:v", "trace_headers", "-f", "null", "-"])
-		.output()
-		.unwrap();
+	let out = output(
+		Command::new("ffmpeg")
+			.args(["-hide_banner", "-nostdin", "-i"])
+			.arg(path)
+			.args(["-map", "0:v", "-c", "copy", "-frames:v", &frames.min(1 << 30).to_string()])
+			.args(["-bsf:v", "trace_headers", "-f", "null", "-"]),
+	);
 	assert!(out.status.success(), "ffmpeg's trace failed: {}", String::from_utf8_lossy(&out.stderr));
 	let mut sections: Vec<(String, Trace)> = Vec::new();
 	for line in String::from_utf8_lossy(&out.stderr).lines() {
@@ -138,7 +259,11 @@ fn ffmpeg_trace(path: &Path, frames: usize) -> Vec<(String, Trace)> {
 		};
 		let words: Vec<&str> = rest.split_whitespace().collect();
 		match words[0].parse::<usize>() {
-			Ok(pos) => sections.last_mut().unwrap().1.push((pos, words[1].to_string(), words.last().unwrap().parse().unwrap())),
+			Ok(pos) => {
+				let value = words[words.len() - 1].parse().unwrap_or_else(|e| panic!("the value in ffmpeg's {rest}: {e}"));
+				let (_, elements) = sections.last_mut().unwrap_or_else(|| panic!("ffmpeg's trace starts without a section: {rest}"));
+				elements.push((pos, words[1].to_string(), value));
+			}
 			Err(_) => sections.push((rest.trim().to_string(), Vec::new())),
 		}
 	}
@@ -148,7 +273,7 @@ fn ffmpeg_trace(path: &Path, frames: usize) -> Vec<(String, Trace)> {
 /// Every element we read must be one ffmpeg read at the same bit, with the same value, and we
 /// must read every element ffmpeg did, except the profile's constraint flags, which we skip.
 fn compare(what: &str, ours: &[Syntax], theirs: &[(usize, String, i64)]) {
-	let base = |n: &str| n.split('[').next().unwrap().to_string();
+	let base = |n: &str| n.split_once('[').map_or(n, |(base, _)| base).to_string();
 	let by_pos: std::collections::HashMap<usize, &(usize, String, i64)> = theirs.iter().map(|t| (t.0, t)).collect();
 	for s in ours {
 		let Some(t) = by_pos.get(&s.pos) else { panic!("{what}: we read {} at bit {}, where ffmpeg read nothing", s.name, s.pos) };
@@ -165,6 +290,7 @@ fn parameter_sets_match_ffmpegs_trace() {
 	if !have_ffmpeg() {
 		return;
 	}
+	let dir = Scratch::new("params");
 	let x265 = |params: &str, pix: &str| -> Vec<String> {
 		["-pix_fmt", pix, "-c:v", "libx265", "-x265-params"].into_iter().map(String::from).chain([format!("log-level=error:{params}")]).collect()
 	};
@@ -193,19 +319,10 @@ fn parameter_sets_match_ffmpegs_trace() {
 		("vulkan", hardware("hevc_vulkan", &["-init_hw_device", "vulkan", "-vf", "format=nv12,hwupload"]), false),
 	];
 	for (name, args, required) in cases {
-		let path = std::env::temp_dir().join(format!("black-hevc-{}-{name}.mp4", std::process::id()));
-		let out = Command::new("ffmpeg")
-			.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=256x144:rate=24", "-t", "0.5"])
-			.args(&args)
-			.args(["-y".as_ref(), path.as_os_str()])
-			.output()
-			.unwrap();
-		if !out.status.success() {
-			assert!(!required, "ffmpeg failed on {name}: {}", String::from_utf8_lossy(&out.stderr));
-			eprintln!("skipped {name}: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or(""));
+		let Some(path) = encode(&dir, name, &Pattern { size: "256x144", seconds: "0.5", filter: None }, &args, required) else {
 			continue;
-		}
-		let config = Video::read(&mut File::open(&path).unwrap()).unwrap().hevc().unwrap();
+		};
+		let config = read_video(&path).hevc().unwrap();
 		let theirs = ffmpeg_trace(&path, 1);
 		let section = |title: &str| &theirs.iter().find(|s| s.0 == title).unwrap_or_else(|| panic!("{name}: no {title} in ffmpeg's trace")).1;
 		let nal = |kind: u8| config.nal_units.iter().find(|n| n[0] >> 1 & 0x3F == kind).unwrap();
@@ -218,32 +335,25 @@ fn parameter_sets_match_ffmpegs_trace() {
 		let [left, right, top, bottom] = sps.crop;
 		assert_eq!((sps.width - left - right, sps.height - top - bottom), (256, 144), "{name}: the picture after cropping");
 		eprintln!("{name}: {} SPS and {} PPS elements match", section("Sequence Parameter Set").len(), section("Picture Parameter Set").len());
-		let _ = std::fs::remove_file(&path);
 	}
 }
 
 /// Compare the slice headers of the first `frames` frames with ffmpeg's; returns how many.
 fn check_slices(name: &str, path: &Path, frames: usize) -> usize {
-	let video = Video::read(&mut File::open(path).unwrap()).unwrap();
-	let config = video.hevc().unwrap();
-	let mut params = ParamSets::new();
-	for nal in &config.nal_units {
-		params.add(nal).unwrap();
-	}
+	let Hevc { mut file, video, config, mut params } = Hevc::open(path);
 	let theirs: Vec<Trace> = ffmpeg_trace(path, frames).into_iter().filter(|s| s.0 == "Slice Segment Header").map(|s| s.1).collect();
-	let mut file = File::open(path).unwrap();
 	let mut ours = Vec::new();
 	for s in video.samples().iter().take(frames) {
-		let data = s.read(&mut file).unwrap();
+		let data = frame(&mut file, s);
 		let mut previous: Option<SliceHeader> = None;
-		for nal in nal_units(&data, config.length_size).unwrap() {
-			let h = NalHeader::parse(nal).unwrap();
+		for nal in units(&data, &config) {
+			let h = nal_header(nal);
 			if h.is_slice() && h.layer == 0 {
 				let (header, trace) = SliceHeader::trace(nal, &params, previous.as_ref());
 				previous = Some(header.unwrap_or_else(|e| panic!("{name}: slice {}: {e}", ours.len())));
 				ours.push(trace);
 			} else {
-				params.add(nal).unwrap(); // parameter sets sent with the frames
+				add(&mut params, nal); // parameter sets sent with the frames
 			}
 		}
 	}
@@ -259,6 +369,7 @@ fn slice_headers_match_ffmpegs_trace() {
 	if !have_ffmpeg() {
 		return;
 	}
+	let dir = Scratch::new("slices");
 	let x265 =
 		|params: &str| -> Vec<String> { ["-c:v", "libx265", "-x265-params"].into_iter().map(String::from).chain([format!("log-level=error:{params}")]).collect() };
 	let hardware = |codec: &str, extra: &[&str]| -> Vec<String> { ["-c:v", codec].iter().chain(extra).map(|s| s.to_string()).collect() };
@@ -274,21 +385,11 @@ fn slice_headers_match_ffmpegs_trace() {
 		("vulkan", hardware("hevc_vulkan", &["-init_hw_device", "vulkan", "-vf", "format=nv12,hwupload"]), false),
 	];
 	for (name, args, required) in cases {
-		let path = std::env::temp_dir().join(format!("black-hevc-{}-slices-{name}.mp4", std::process::id()));
-		let out = Command::new("ffmpeg")
-			.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=256x144:rate=24", "-t", "3"])
-			.args(&args)
-			.args(["-y".as_ref(), path.as_os_str()])
-			.output()
-			.unwrap();
-		if !out.status.success() {
-			assert!(!required, "ffmpeg failed on {name}: {}", String::from_utf8_lossy(&out.stderr));
-			eprintln!("skipped {name}: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or(""));
+		let Some(path) = encode(&dir, name, &Pattern { size: "256x144", seconds: "3", filter: None }, &args, required) else {
 			continue;
-		}
+		};
 		let n = check_slices(name, &path, usize::MAX);
 		eprintln!("{name}: {n} slice headers match");
-		let _ = std::fs::remove_file(&path);
 	}
 }
 
@@ -341,44 +442,39 @@ fn rbsp_of_nal(nal: &[u8]) -> Vec<usize> {
 /// start at its entry point, and the coding units and luma blocks cover the picture once.
 /// Returns how many keyframes and transform blocks.
 fn check_keyframes(name: &str, path: &Path) -> (usize, u64) {
-	let video = Video::read(&mut File::open(path).unwrap()).unwrap();
-	let config = video.hevc().unwrap();
-	let mut params = ParamSets::new();
-	for nal in &config.nal_units {
-		params.add(nal).unwrap();
-	}
-	let mut file = File::open(path).unwrap();
+	let Hevc { mut file, video, config, mut params } = Hevc::open(path);
 	let (mut pictures, mut blocks) = (0, 0);
 	for key in video.samples().iter().filter(|s| s.keyframe) {
-		let data = key.read(&mut file).unwrap();
-		let units = nal_units(&data, config.length_size).unwrap();
+		let data = frame(&mut file, key);
+		let units = units(&data, &config);
 		for nal in &units {
-			if !NalHeader::parse(nal).unwrap().is_slice() {
-				params.add(nal).unwrap();
+			if !nal_header(nal).is_slice() {
+				add(&mut params, nal);
 			}
 		}
 		let mut sink = Coverage::default();
 		let mut picture: Option<PictureParser> = None;
 		let mut previous: Option<SliceHeader> = None;
 		for nal in units {
-			let h = NalHeader::parse(nal).unwrap();
+			let h = nal_header(nal);
 			if !h.is_slice() || h.layer != 0 {
 				continue;
 			}
-			let header = SliceHeader::parse(nal, &params, previous.as_ref()).unwrap();
-			let (pps, sps) = params.get(u32::from(header.pps_id)).unwrap();
-			let parser = picture.get_or_insert_with(|| PictureParser::new(sps, pps).unwrap());
+			let header = SliceHeader::parse(nal, &params, previous.as_ref()).unwrap_or_else(|e| panic!("{name}: keyframe at {}: {e}", key.offset));
+			let (pps, sps) = params.get(u32::from(header.pps_id)).expect("the slice's header was read with this PPS");
+			let parser = picture.get_or_insert_with(|| PictureParser::new(sps, pps).unwrap_or_else(|e| panic!("{name}: {e}")));
 			let rbsp = black_hevc::rbsp(nal);
 			let stats = parser.slice(&header, &rbsp, &mut sink).unwrap_or_else(|e| panic!("{name}: keyframe at {}: {e}", key.offset));
 			let map = rbsp_of_nal(nal);
-			let start = map.iter().position(|&r| r == header.data_offset).unwrap();
+			let start = map.iter().position(|&r| r == header.data_offset).expect("the slice data starts inside its NAL unit");
 			let want: Vec<usize> = std::iter::once(header.data_offset).chain(header.entry_points.iter().map(|&e| map[start + e as usize])).collect();
 			assert_eq!(stats.substreams, want, "{name}: wavefront rows");
 			previous = Some(header);
 		}
-		let (_, sps) = params.get(u32::from(previous.unwrap().pps_id)).unwrap();
+		let (Some(last), Some(picture)) = (previous, picture) else { panic!("{name}: no slice in the keyframe at {}", key.offset) };
+		let (_, sps) = params.get(u32::from(last.pps_id)).expect("the last slice was read with this PPS");
 		let area = u64::from(sps.width) * u64::from(sps.height);
-		assert!(picture.unwrap().complete(), "{name}: every CTB");
+		assert!(picture.complete(), "{name}: every CTB");
 		assert_eq!((sink.cu_area, sink.luma_area), (area, area), "{name}: coverage");
 		pictures += 1;
 		blocks += sink.blocks;
@@ -417,42 +513,28 @@ fn encoder_cases() -> Vec<(&'static str, Vec<String>, bool)> {
 
 /// Encode a second of noisy test pattern at 200x120, or `None` if an optional encoder failed.
 /// (The GPU uploads add their own noise.)
-fn encode_case(name: &str, args: &[String], required: bool) -> Option<PathBuf> {
+fn encode_case(dir: &Scratch, name: &str, args: &[String], required: bool) -> Option<PathBuf> {
 	let gpu = args.iter().any(|a| a.contains("hwupload"));
-	encode(name, args, required, (!gpu).then_some("noise=alls=30:allf=t"))
+	let pattern = Pattern { size: "200x120", seconds: "1", filter: (!gpu).then_some("noise=alls=30:allf=t") };
+	encode(dir, name, &pattern, args, required)
 }
 
-/// [`encode_case`], with the test pattern through `filter` if there is one.
-fn encode(name: &str, args: &[String], required: bool, filter: Option<&str>) -> Option<PathBuf> {
-	let path = std::env::temp_dir().join(format!("black-hevc-{}-keys-{name}.mp4", std::process::id()));
-	let out = Command::new("ffmpeg")
-		.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=200x120:rate=24", "-t", "1"])
-		.args(filter.map(|f| ["-vf", f]).iter().flatten())
-		.args(args)
-		.args(["-y".as_ref(), path.as_os_str()])
-		.output()
-		.unwrap();
-	if !out.status.success() {
-		assert!(!required, "ffmpeg failed on {name}: {}", String::from_utf8_lossy(&out.stderr));
-		eprintln!("skipped {name}: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or(""));
-		return None;
-	}
-	Some(path)
-}
+/// The same second without noise, which makes any two ways of interpolating chroma differ a lot.
+const QUIET: Pattern = Pattern { size: "200x120", seconds: "1", filter: None };
 
 #[test]
 fn keyframes_read_to_the_end() {
 	if !have_ffmpeg() {
 		return;
 	}
+	let dir = Scratch::new("read");
 	for (name, args, required) in encoder_cases() {
-		let Some(path) = encode_case(name, &args, required) else {
+		let Some(path) = encode_case(&dir, name, &args, required) else {
 			continue;
 		};
 		let (pictures, blocks) = check_keyframes(name, &path);
 		assert!(pictures >= 4, "{name}: {pictures} keyframes");
 		eprintln!("{name}: {pictures} keyframes, {blocks} transform blocks, read to the end");
-		let _ = std::fs::remove_file(&path);
 	}
 }
 
@@ -468,18 +550,13 @@ fn pix_fmt(pic: &Picture) -> String {
 /// Decode every keyframe, and write each one out as a raw HEVC stream of its own for ffmpeg (a
 /// CRA marked as a BLA, so it starts a new sequence). `check` gets the keyframe's number, our
 /// picture and the stream's path. Returns how many keyframes.
-fn each_keyframe(name: &str, path: &Path, mut check: impl FnMut(usize, &Picture, &Path)) -> usize {
-	let video = Video::read(&mut File::open(path).unwrap()).unwrap();
-	let config = video.hevc().unwrap();
-	let mut params = ParamSets::new();
-	for nal in &config.nal_units {
-		params.add(nal).unwrap();
-	}
-	let mut file = File::open(path).unwrap();
+fn each_keyframe(dir: &Scratch, name: &str, path: &Path, mut check: impl FnMut(usize, &Picture, &Path)) -> usize {
+	let Hevc { mut file, video, config, mut params } = Hevc::open(path);
+	let hevc = dir.file("keyframe.hevc");
 	let mut count = 0;
 	for key in video.samples().iter().filter(|s| s.keyframe) {
-		let data = key.read(&mut file).unwrap();
-		let units = nal_units(&data, config.length_size).unwrap();
+		let data = frame(&mut file, key);
+		let units = units(&data, &config);
 		let pic = picture::decode(&mut params, &units).unwrap_or_else(|e| panic!("{name}: keyframe {count}: {e}"));
 		let mut stream = Vec::new();
 		for nal in config.nal_units.iter().map(Vec::as_slice).chain(units) {
@@ -491,10 +568,8 @@ fn each_keyframe(name: &str, path: &Path, mut check: impl FnMut(usize, &Picture,
 				stream.extend(nal);
 			}
 		}
-		let hevc = path.with_extension(format!("{count}.hevc"));
-		std::fs::write(&hevc, stream).unwrap();
+		std::fs::write(&hevc, stream).unwrap_or_else(|e| panic!("writing {}: {e}", hevc.display()));
 		check(count, &pic, &hevc);
-		let _ = std::fs::remove_file(&hevc);
 		count += 1;
 	}
 	count
@@ -503,21 +578,21 @@ fn each_keyframe(name: &str, path: &Path, mut check: impl FnMut(usize, &Picture,
 /// ffmpeg's decode of one keyframe's stream, with its loop filters skipped (ours aren't done
 /// yet), through `filter` if there is one, as `pix_fmt` raw video.
 fn ffmpeg_decode(name: &str, hevc: &Path, filter: Option<&str>, pix_fmt: &str) -> Vec<u8> {
-	let out = Command::new("ffmpeg")
-		.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-		.args(["-skip_loop_filter", "all", "-i"])
-		.arg(hevc)
-		.args(filter.map(|f| ["-vf", f]).iter().flatten())
-		.args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"])
-		.output()
-		.unwrap();
+	let out = output(
+		Command::new("ffmpeg")
+			.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+			.args(["-skip_loop_filter", "all", "-i"])
+			.arg(hevc)
+			.args(filter.map(|f| ["-vf", f]).iter().flatten())
+			.args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]),
+	);
 	assert!(out.status.success(), "{name}: ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr));
 	out.stdout
 }
 
 /// Every keyframe's shown samples must match ffmpeg's exactly. Returns how many keyframes.
-fn check_pixels(name: &str, path: &Path) -> usize {
-	each_keyframe(name, path, |count, pic, hevc| {
+fn check_pixels(dir: &Scratch, name: &str, path: &Path) -> usize {
+	each_keyframe(dir, name, path, |count, pic, hevc| {
 		let out = ffmpeg_decode(name, hevc, None, &pix_fmt(pic));
 		let mut theirs = out.as_slice();
 		for c in 0..pic.planes.len() {
@@ -540,9 +615,9 @@ fn check_pixels(name: &str, path: &Path) -> usize {
 /// the same matrix and range, chroma placed where H.265 puts it by default (ffmpeg would
 /// centre it across) and its bilinear scaling: returns the largest difference in any channel
 /// of any pixel, and the mean difference, over all keyframes.
-fn check_colours(name: &str, path: &Path, max: u32) -> (u8, f64) {
+fn check_colours(dir: &Scratch, name: &str, path: &Path, max: u32) -> (u8, f64) {
 	let (mut largest, mut total, mut n) = (0, 0u64, 0u64);
-	each_keyframe(name, path, |count, pic, hevc| {
+	each_keyframe(dir, name, path, |count, pic, hevc| {
 		let ours = still::rgb(pic, max);
 		let matrix = match pic.colour.matrix {
 			1 => "bt709",
@@ -576,7 +651,7 @@ fn stills_match_ffmpegs_colours() {
 	if !have_ffmpeg() {
 		return;
 	}
-	// Without noise, which makes any two ways of interpolating chroma differ a lot.
+	let dir = Scratch::new("colours");
 	let cases = [
 		("rgb-420", "yuv420p", ""),
 		("rgb-422", "yuv422p", ""),
@@ -594,17 +669,16 @@ fn stills_match_ffmpegs_colours() {
 			.chain(colour.split_whitespace())
 			.map(String::from)
 			.collect();
-		let path = encode(name, &args, true, None).unwrap();
+		let path = encode(&dir, name, &QUIET, &args, true).unwrap();
 		// Full size (chroma scaled up), then scaled down.
 		for max in [0, 90] {
-			let (largest, mean) = check_colours(name, &path, max);
+			let (largest, mean) = check_colours(&dir, name, &path, max);
 			eprintln!("{name} at {max}: differ by {largest} at most, {mean:.3} on average");
 			// ffmpeg scales planar RGB its own way; 4:4:4 YUV checks our scaling instead.
 			if !(name == "rgb-gbr" && max > 0) {
 				assert!(largest <= 1, "{name} at {max}: differ by {largest}");
 			}
 		}
-		let _ = std::fs::remove_file(&path);
 	}
 }
 
@@ -613,14 +687,14 @@ fn keyframes_match_ffmpegs_pixels() {
 	if !have_ffmpeg() {
 		return;
 	}
+	let dir = Scratch::new("pixels");
 	for (name, args, required) in encoder_cases() {
-		let Some(path) = encode_case(name, &args, required) else {
+		let Some(path) = encode_case(&dir, name, &args, required) else {
 			continue;
 		};
-		let pictures = check_pixels(name, &path);
+		let pictures = check_pixels(&dir, name, &path);
 		assert!(pictures >= 4, "{name}: {pictures} keyframes");
 		eprintln!("{name}: {pictures} keyframes match ffmpeg's");
-		let _ = std::fs::remove_file(&path);
 	}
 }
 
@@ -629,7 +703,7 @@ fn keyframes_match_ffmpegs_pixels() {
 #[ignore]
 fn pixels_of_a_real_video() {
 	let path = std::env::var_os("BLACK_HEVC_VIDEO").expect("set BLACK_HEVC_VIDEO to a video's path");
-	let n = check_pixels("the video", Path::new(&path));
+	let n = check_pixels(&Scratch::new("real-pixels"), "the video", Path::new(&path));
 	eprintln!("{n} keyframes match");
 }
 
@@ -638,8 +712,9 @@ fn pixels_of_a_real_video() {
 #[ignore]
 fn stills_of_a_real_video() {
 	let path = std::env::var_os("BLACK_HEVC_VIDEO").expect("set BLACK_HEVC_VIDEO to a video's path");
+	let dir = Scratch::new("real-stills");
 	for max in [0, 320] {
-		let (largest, mean) = check_colours("the video", Path::new(&path), max);
+		let (largest, mean) = check_colours(&dir, "the video", Path::new(&path), max);
 		eprintln!("at {max}: differ by {largest} at most, {mean:.3} on average");
 		assert!(largest <= 1, "at {max}: differ by {largest}");
 	}
@@ -654,15 +729,16 @@ fn c_interface_gives_the_still() {
 	if !have_ffmpeg() {
 		return;
 	}
+	let dir = Scratch::new("c-interface");
 	let args: Vec<String> = ["-c:v", "libx265", "-x265-params", "log-level=error:keyint=12"].map(String::from).into();
-	let path = encode("c-interface", &args, true, None).unwrap();
+	let path = encode(&dir, "c-interface", &QUIET, &args, true).unwrap();
 	let video = CString::new(path.to_str().unwrap()).unwrap();
 	let (mut png, mut len) = (std::ptr::null_mut(), 0);
 	let code = unsafe { black_hevc_still(video.as_ptr(), 0.6, 90, &mut png, &mut len, std::ptr::null_mut(), 0) };
 	assert_eq!(code, OK);
 	let bytes = unsafe { std::slice::from_raw_parts(png, len) }.to_vec();
 	unsafe { black_hevc_free(png, len) };
-	let out = path.with_extension("png");
+	let out = dir.file("still.png");
 	let out_c = CString::new(out.to_str().unwrap()).unwrap();
 	let code = unsafe { black_hevc_still_file(video.as_ptr(), 0.6, 90, out_c.as_ptr(), std::ptr::null_mut(), 0) };
 	assert_eq!(code, OK);
@@ -684,8 +760,6 @@ fn c_interface_gives_the_still() {
 	let image = black_png::decode(&bytes, 1 << 20).unwrap();
 	assert_eq!((image.width, image.height), (rgb.width, rgb.height));
 	assert_eq!(image.pixels, rgb.pixels);
-	let _ = std::fs::remove_file(&out);
-	let _ = std::fs::remove_file(&path);
 }
 
 /// Damaged keyframes (flipped bits, overwritten runs of bytes, cut-off NAL units, in the
@@ -696,6 +770,7 @@ fn damaged_keyframes_never_panic() {
 	if !have_ffmpeg() {
 		return;
 	}
+	let dir = Scratch::new("damage");
 	const TRIALS: usize = 400;
 	let mut state = 0x9E37_79B9_7F4A_7C15_u64;
 	let mut random = move |below: usize| {
@@ -708,7 +783,7 @@ fn damaged_keyframes_never_panic() {
 	let mut panics = Vec::new();
 	let mut decoded = 0;
 	for (name, args, _) in encoder_cases().into_iter().filter(|c| cases.contains(&c.0)) {
-		let path = encode_case(name, &args, true).unwrap();
+		let path = encode_case(&dir, name, &args, true).unwrap();
 		let mut file = File::open(&path).unwrap();
 		let video = Video::read(&mut file).unwrap();
 		let config = video.hevc().unwrap();
@@ -759,7 +834,6 @@ fn damaged_keyframes_never_panic() {
 				assert!(took.as_secs() < 5, "{name}, trial {trial}: took {took:?}");
 			}
 		}
-		let _ = std::fs::remove_file(&path);
 	}
 	eprintln!("{decoded} of {} damaged keyframes still decoded; {} panicked", cases.len() * 2 * TRIALS, panics.len());
 	assert!(panics.is_empty(), "{}", panics.join("\n"));
