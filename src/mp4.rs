@@ -15,6 +15,9 @@ const MAX_INDEX: u64 = 256 << 20;
 /// The most samples a track may have: a week at 25 frames a second.
 const MAX_SAMPLES: u64 = 1 << 24;
 
+/// A frame's data runs past the end of the file.
+const CUT_FRAME: &str = "the file ends inside a frame's data";
+
 /// The first video track of an MP4 file.
 #[derive(Clone, Debug)]
 pub struct Video {
@@ -82,10 +85,16 @@ impl Video {
 impl Sample {
 	/// Read this sample's data from the file.
 	pub fn read<R: Read + Seek>(&self, file: &mut R) -> Result<Vec<u8>> {
+		// The size is only the index's claim, up to 4 GB: check it before making room for it, as a
+		// failed allocation ends the process.
+		let len = file.seek(SeekFrom::End(0))?;
 		file.seek(SeekFrom::Start(self.offset))?;
+		if u64::from(self.size) > len.saturating_sub(self.offset) {
+			return Err(Error::corrupt(CUT_FRAME));
+		}
 		let mut data = vec![0; self.size as usize];
 		file.read_exact(&mut data).map_err(|e| match e.kind() {
-			std::io::ErrorKind::UnexpectedEof => Error::corrupt("the file ends inside a frame's data"),
+			std::io::ErrorKind::UnexpectedEof => Error::corrupt(CUT_FRAME),
 			_ => e.into(),
 		})?;
 		Ok(data)
@@ -717,6 +726,41 @@ mod tests {
 		let old = full(b"stts", 0, &[2, 4, 100, 2, 200]).len();
 		let stbl = [&stbl[..at], &short_stts, &stbl[at + old..]].concat();
 		assert!(corrupt(&file(&moov(&bx(b"stbl", &[&stbl[8..]]), &[]))));
+	}
+
+	/// A file that notes the biggest read asked of it.
+	struct Watched {
+		file: Cursor<Vec<u8>>,
+		biggest: usize,
+	}
+
+	impl Read for Watched {
+		fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+			self.biggest = self.biggest.max(buf.len());
+			self.file.read(buf)
+		}
+	}
+
+	impl Seek for Watched {
+		fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+			self.file.seek(to)
+		}
+	}
+
+	/// A failed allocation ends the process, the C interface's caller with it, so a frame's
+	/// size must be checked against the file before there's a buffer for it.
+	#[test]
+	fn a_frame_bigger_than_the_file_is_refused_before_making_room_for_it() {
+		let read = |offset, size| {
+			let mut file = Watched { file: Cursor::new(vec![7; 100]), biggest: 0 };
+			let data = Sample { offset, size, time: 0, keyframe: true }.read(&mut file);
+			(data, file.biggest)
+		};
+		let short = Err(Error::corrupt("the file ends inside a frame's data"));
+		assert_eq!(read(40, 60), (Ok(vec![7; 60]), 60), "up to the end of the file");
+		assert_eq!(read(40, 61), (short.clone(), 0), "one byte past it");
+		assert_eq!(read(0, 1 << 28), (short.clone(), 0));
+		assert_eq!(read(200, 1), (short, 0), "wholly past it");
 	}
 
 	#[test]
