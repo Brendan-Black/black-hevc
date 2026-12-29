@@ -7,7 +7,7 @@ repository = "https://github.com/Brendan-Black/black-hevc"
 description = "HEVC (H.265) keyframes from MP4 files, with no third-party dependencies"
 
 [package.metadata.black]
-version = "0.3.1"
+version = "0.6.0"
 
 # rlib for Rust, cdylib for everything else (include/black_hevc.h).
 [lib]
@@ -22,9 +22,13 @@ black-png = { git = "https://github.com/Brendan-Black/black-png", tag = "v0.1.0"
 [lints.rust]
 # black errors/dont-swallow (correctness): an ignored Result is a swallowed error. forbid, so no #[allow] lifts it.
 unused_must_use = "forbid"
+# Memory safety rests on people wherever there is unsafe: allow it in one place, with #[expect(unsafe_code, reason = "...")].
+unsafe_code = "warn"
 
 [lints.clippy]
 # black errors/dont-swallow: `let _ = result;` discards an error on purpose; handle it, or say why with #[expect].
 let_underscore_must_use = "warn"
 # black errors/messages-for-debuggers: expect("why this can't fail") says what broke; unwrap() doesn't. Tests may unwrap.
 unwrap_used = "warn"
+# Every #[expect] or #[allow] says why, with reason = "...": the README asks for it, and this lint holds it.
+allow_attributes_without_reason = "warn"

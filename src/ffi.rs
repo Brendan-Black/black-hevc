@@ -5,6 +5,8 @@
 //! the caller's `error` buffer (UTF-8, cut to fit, always NUL-terminated) when it's given one.
 //! Panics are caught and reported as [`PANIC`]; they never cross into the caller.
 
+#![expect(unsafe_code, reason = "the C boundary: pointers from the caller, and unmangled names for it to link to; the rest of the crate is safe")]
+
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -66,13 +68,13 @@ unsafe fn run(error: *mut c_char, error_cap: usize, f: impl FnOnce() -> Result<(
 	code
 }
 
+/// What the video argument is called in errors.
+const VIDEO: &str = "video";
+
 /// A NUL-terminated UTF-8 path argument.
 ///
 /// # Safety
 /// `p` is null or a NUL-terminated string that outlives `'a`.
-/// What the video argument is called in errors.
-const VIDEO: &str = "video";
-
 unsafe fn path<'a>(p: *const c_char, what: &str) -> Result<&'a Path, Failure> {
 	if p.is_null() {
 		return Err((ARGUMENT, format!("the {what} path is null")));
@@ -90,14 +92,14 @@ unsafe fn path<'a>(p: *const c_char, what: &str) -> Result<&'a Path, Failure> {
 /// writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn black_hevc_still_file(video: *const c_char, seconds: f64, max: u32, out: *const c_char, error: *mut c_char, error_cap: usize) -> i32 {
-	// SAFETY: the caller's promises, passed on.
-	unsafe {
-		run(error, error_cap, || {
-			let (video, out) = (path(video, VIDEO)?, path(out, "PNG")?);
-			let png = still(video, seconds, max)?;
-			std::fs::write(out, png).map_err(|e| (IO, format!("writing {} failed: {e}", out.display())))
-		})
-	}
+	let write_still = || {
+		// SAFETY: the caller's promise: both are null or strings that last for this call.
+		let (video, out) = unsafe { (path(video, VIDEO)?, path(out, "PNG")?) };
+		let png = still(video, seconds, max)?;
+		std::fs::write(out, png).map_err(|e| (IO, format!("writing {} failed: {e}", out.display())))
+	};
+	// SAFETY: the caller's promise about `error`, passed on.
+	unsafe { run(error, error_cap, write_still) }
 }
 
 /// [`black_hevc_still_file`], with the PNG returned in memory instead: `*png` and `*png_len` are
@@ -117,18 +119,23 @@ pub unsafe extern "C" fn black_hevc_still(
 	error: *mut c_char,
 	error_cap: usize,
 ) -> i32 {
-	// SAFETY: the caller's promises, passed on.
-	unsafe {
-		run(error, error_cap, || {
-			if png.is_null() || png_len.is_null() {
-				return Err((ARGUMENT, "png or png_len is null".into()));
-			}
-			let bytes = still(path(video, VIDEO)?, seconds, max)?.into_boxed_slice();
+	let give_still = || {
+		if png.is_null() || png_len.is_null() {
+			return Err((ARGUMENT, "png or png_len is null".into()));
+		}
+		// SAFETY: the caller's promise: null, or a string that lasts for this call.
+		let video = unsafe { path(video, VIDEO)? };
+		let bytes = still(video, seconds, max)?.into_boxed_slice();
+		// SAFETY: neither is null, and the caller promises they're writable. Nothing after
+		// into_raw can fail, so the buffer always reaches the caller.
+		unsafe {
 			*png_len = bytes.len();
 			*png = Box::into_raw(bytes).cast();
-			Ok(())
-		})
-	}
+		}
+		Ok(())
+	};
+	// SAFETY: the caller's promise about `error`, passed on.
+	unsafe { run(error, error_cap, give_still) }
 }
 
 /// Give back a buffer from [`black_hevc_still`]. Null does nothing.

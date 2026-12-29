@@ -121,15 +121,9 @@ pub(crate) mod ctx {
 	pub const SIG_COEFF: usize = 63; // 44: 42, then luma and chroma with transform_skip_context
 	pub const GREATER1: usize = 107; // 24
 	pub const GREATER2: usize = 131; // 6
-	// The range extension's cross-component prediction and chroma QP offsets, not supported yet.
-	#[allow(dead_code)]
-	pub const LOG2_RES_SCALE_ABS: usize = 137; // 8
-	#[allow(dead_code)]
-	pub const RES_SCALE_SIGN: usize = 145; // 2
-	#[allow(dead_code)]
-	pub const CU_CHROMA_QP_OFFSET_FLAG: usize = 147;
-	#[allow(dead_code)]
-	pub const CU_CHROMA_QP_OFFSET_IDX: usize = 148;
+	// Then the range extension's cross-component prediction and chroma QP offsets, not supported
+	// yet: log2_res_scale_abs_plus1 (137, 8 of them), res_scale_sign_flag (145, 2),
+	// cu_chroma_qp_offset_flag (147) and cu_chroma_qp_offset_idx (148).
 	pub const COUNT: usize = 149;
 }
 
@@ -496,7 +490,7 @@ mod tests {
 		assert_eq!(Context::new(1, 0), Context { state: 62, mps: false }, "clipped to state 62");
 		let all = Contexts::new(30);
 		assert_eq!(all.ctx[ctx::SPLIT_CU], Context::new(139, 30));
-		assert_eq!(all.ctx[ctx::CU_CHROMA_QP_OFFSET_IDX], Context::new(154, 30));
+		assert_eq!(all.ctx[ctx::COUNT - 1], Context::new(154, 30));
 		assert_eq!(all.ctx[ctx::GREATER2 + 5], Context::new(152, 30));
 		assert_eq!(all.ctx[ctx::SIG_COEFF + 43], Context::new(111, 30));
 	}

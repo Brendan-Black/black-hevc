@@ -596,7 +596,7 @@ impl<S: Sink> Run<'_, '_, '_, S> {
 
 	/// transform_tree (7.3.8.8). `parent` holds the parent's cbf_cb, cbf_cr and, for 4:2:2,
 	/// the second cbf_cb and cbf_cr.
-	#[allow(clippy::too_many_arguments)]
+	#[expect(clippy::too_many_arguments, reason = "they are transform_tree's parameters in H.265 7.3.8.8, plus what it passes down")]
 	fn transform_tree(
 		&mut self,
 		cu: &CodingUnit,
@@ -641,7 +641,7 @@ impl<S: Sink> Run<'_, '_, '_, S> {
 	}
 
 	/// transform_unit (7.3.8.10).
-	#[allow(clippy::too_many_arguments)]
+	#[expect(clippy::too_many_arguments, reason = "they are transform_unit's parameters in H.265 7.3.8.10, plus the flags transform_tree read")]
 	fn transform_unit(
 		&mut self,
 		cu: &CodingUnit,
@@ -963,7 +963,7 @@ fn scan_idx(mode: u8, log2: u8, c: u8, format: u8) -> usize {
 
 /// sig_coeff_flag's context (9.3.4.2.5). `prev` says which of the sub-blocks to the right (1)
 /// and below (2) have coefficients.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "they are the inputs H.265 9.3.4.2.5 derives the context from; it runs for every coefficient")]
 fn sig_ctx(xc: usize, yc: usize, log2: u8, chroma: bool, scan: usize, xs: usize, ys: usize, prev: u8) -> usize {
 	let s = if log2 == 2 {
 		CTX_IDX_MAP[(yc << 2) + xc] as usize

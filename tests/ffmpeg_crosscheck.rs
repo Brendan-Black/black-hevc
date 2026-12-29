@@ -647,6 +647,7 @@ fn stills_of_a_real_video() {
 
 /// The C interface's PNG, in memory and as a file, holds the same pixels as `still::rgb`.
 #[test]
+#[expect(unsafe_code, reason = "calls the C interface as a C caller would")]
 fn c_interface_gives_the_still() {
 	use black_hevc::ffi::{OK, black_hevc_free, black_hevc_still, black_hevc_still_file};
 	use std::ffi::CString;
