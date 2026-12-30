@@ -4,13 +4,17 @@
 
 #![cfg(windows)]
 
+use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
 use std::num::ParseIntError;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::str::FromStr;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use black_hevc::mp4::{HevcConfig, Sample, Video, nal_units};
 use black_hevc::nal::NalHeader;
@@ -74,9 +78,54 @@ fn a_panic_removes_the_tests_directory() {
 	assert!(!made.try_exists().unwrap(), "{} is still there", made.display());
 }
 
+/// How long one run of ffmpeg or ffprobe may take. The slowest here takes under a second with all
+/// tests in parallel; but hevc_amf once hung for over 6 minutes, on two cores.
+const LIMIT: Duration = Duration::from_secs(60);
+
 /// Run ffmpeg or ffprobe to its end, whether it succeeds or not.
 fn output(command: &mut Command) -> Output {
-	command.output().unwrap_or_else(|e| panic!("running {command:?}: {e}"))
+	output_within(command, LIMIT).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Run a command to its end, or kill it once `limit` has passed. An error says which command.
+fn output_within(command: &mut Command, limit: Duration) -> Result<Output, String> {
+	let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("running {command:?}: {e}"))?;
+	// Both pipes are read while waiting: a full one would stop the command. They close when it
+	// ends, so waiting for that is waiting for the command, which std can't do with a limit.
+	let (open, closed) = mpsc::channel();
+	let stdout = read_to_close(child.stdout.take().expect("stdout is piped"), open.clone());
+	let stderr = read_to_close(child.stderr.take().expect("stderr is piped"), open);
+	let in_time = closed.recv_timeout(limit) != Err(RecvTimeoutError::Timeout);
+	if !in_time {
+		child.kill().map_err(|e| format!("{command:?} still ran after {limit:?}, and can't be killed: {e}"))?;
+	}
+	let status = child.wait().map_err(|e| format!("waiting for {command:?}: {e}"))?;
+	let read = |pipe: JoinHandle<io::Result<Vec<u8>>>| pipe.join().expect("reading doesn't panic").map_err(|e| format!("reading from {command:?}: {e}"));
+	let out = Output { status, stdout: read(stdout)?, stderr: read(stderr)? };
+	if in_time { Ok(out) } else { Err(format!("{command:?} still ran after {limit:?}, and was killed. {}", String::from_utf8_lossy(&out.stderr))) }
+}
+
+/// Read a pipe until it closes, on a thread of its own, and drop `open` then.
+fn read_to_close(mut pipe: impl Read + Send + 'static, open: mpsc::Sender<Infallible>) -> JoinHandle<io::Result<Vec<u8>>> {
+	std::thread::spawn(move || {
+		let mut all = Vec::new();
+		let read = pipe.read_to_end(&mut all); // no limit: ffmpeg's own output, for a limited time
+		drop(open);
+		read.map(|_| all)
+	})
+}
+
+#[test]
+fn a_command_that_never_ends_is_killed_at_the_limit() {
+	let dir = Scratch::new("limit");
+	let limit = Duration::from_secs(1);
+	let start = Instant::now();
+	let error = output_within(Command::new("ping").args(["-t", "127.0.0.1"]).current_dir(&dir.0), limit).unwrap_err();
+	assert!(start.elapsed() >= limit, "gave up after {:?}", start.elapsed());
+	assert!(error.contains(r#""ping" "-t" "127.0.0.1""#) && error.contains("1s"), "{error}");
+	// Windows removes no directory that a running process works in, so this shows ping is gone.
+	std::fs::remove_dir(&dir.0).unwrap();
+	std::fs::create_dir(&dir.0).unwrap();
 }
 
 /// ffmpeg's moving test pattern, as the encoders get it.
