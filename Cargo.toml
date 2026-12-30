@@ -7,7 +7,8 @@ repository = "https://github.com/Brendan-Black/black-hevc"
 description = "HEVC (H.265) keyframes from MP4 files, with no third-party dependencies"
 
 [package.metadata.black]
-version = "0.6.0"
+version = "0.7.0"
+targets = ["host-tuple", "x86_64-pc-windows-msvc"]
 
 # rlib for Rust, cdylib for everything else (include/black_hevc.h).
 [lib]
