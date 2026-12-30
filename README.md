@@ -106,6 +106,17 @@ cargo run --release --example still -- video.mp4 240 still.png 320   # the still
 The checks against ffmpeg build only for Windows. `cargo black check` checks them on Linux too, since `Cargo.toml` lists
 Windows under `targets`; that needs no Windows linker, only `rustup target add x86_64-pc-windows-msvc`.
 
+They need ffmpeg and ffprobe on `PATH`, with libx264 and libx265 (`winget install Gyan.FFmpeg`), and fail without them. To
+skip them instead, set `BLACK_HEVC_TESTS_WITHOUT=ffmpeg`; each skip is shown. From WSL, `WSLENV` passes the variable on to
+Windows (winrun is a script that builds here and runs the tests there):
+
+```sh
+BLACK_HEVC_TESTS_WITHOUT=ffmpeg WSLENV=BLACK_HEVC_TESTS_WITHOUT winrun --test
+```
+
+The hardware encoders (hevc_nvenc, hevc_amf, hevc_vulkan) are optional: a case whose encoder fails is skipped, and shown.
+A run of ffmpeg that takes over a minute is killed, and its test fails.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

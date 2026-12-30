@@ -1,13 +1,13 @@
 //! Checks the MP4 reader against ffmpeg's. ffmpeg writes test videos in several layouts, and
 //! for each one, every frame's place, size, time and keyframe flag must match what ffprobe
-//! reports. Runs on Windows, where ffmpeg is installed; skips when ffmpeg isn't on PATH.
+//! reports. Runs on Windows. Without ffmpeg the tests fail, unless told to skip: see [`WITHOUT`].
 
 #![cfg(windows)]
 
 use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::num::ParseIntError;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -25,12 +25,49 @@ use black_hevc::slice_data::{CodingUnit, PictureParser, Sink, TransformBlock};
 use black_hevc::still;
 use black_hevc::{Error, Syntax};
 
+/// Names what this machine may lack: `ffmpeg` skips the tests that need it, where it is missing.
+const WITHOUT: &str = "BLACK_HEVC_TESTS_WITHOUT";
+
+/// Whether a test that needs ffmpeg can run. Where it can't, the test fails, unless [`WITHOUT`]
+/// allows skipping it.
 fn have_ffmpeg() -> bool {
-	let found = Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success());
-	if !found {
-		eprintln!("skipped: no ffmpeg on PATH");
+	let Err(missing) = look_for_ffmpeg() else {
+		return true;
+	};
+	assert!(
+		std::env::var_os(WITHOUT).is_some_and(|v| v == "ffmpeg"),
+		"{missing}. This test needs ffmpeg and ffprobe on PATH, with libx264 and libx265: winget install Gyan.FFmpeg has them all. \
+		 {WITHOUT}=ffmpeg skips the test instead"
+	);
+	show_skip(&missing);
+	false
+}
+
+/// Look for ffmpeg, ffprobe and the encoders that must be there; the error says what is missing.
+fn look_for_ffmpeg() -> Result<(), String> {
+	let run = |command: &mut Command| {
+		let out = output_within(command, LIMIT)?;
+		if out.status.success() { Ok(out.stdout) } else { Err(format!("{command:?} failed: {}", String::from_utf8_lossy(&out.stderr))) }
+	};
+	run(Command::new("ffprobe").arg("-version"))?;
+	let encoders = run(Command::new("ffmpeg").args(["-hide_banner", "-encoders"]))?;
+	let encoders = String::from_utf8_lossy(&encoders);
+	for needed in ["libx264", "libx265"] {
+		// A line is the encoder's flags, its name, and what it is.
+		if !encoders.lines().any(|l| l.split_whitespace().nth(1) == Some(needed)) {
+			return Err(format!("ffmpeg has no encoder {needed}"));
+		}
 	}
-	found
+	Ok(())
+}
+
+/// Say that a test, or a case of it, was skipped. cargo test hides what `eprintln!` writes in a
+/// test that passes, but not this.
+fn show_skip(what: &str) {
+	let thread = std::thread::current(); // named after its test
+	let line = format!("skipped in {}: {what}\n", thread.name().unwrap_or("a test"));
+	// In one write, so that no other test's output lands inside the line.
+	io::stderr().write_all(line.as_bytes()).expect("stderr takes a line");
 }
 
 /// A new directory for one test's files, removed when the test ends, also by a panic. The tests
@@ -153,7 +190,7 @@ fn encode(dir: &Scratch, name: &str, pattern: &Pattern, args: &[impl AsRef<OsStr
 	}
 	let errors = String::from_utf8_lossy(&out.stderr);
 	assert!(!required, "ffmpeg failed on {name}: {errors}");
-	eprintln!("skipped {name}: {}", errors.lines().last().unwrap_or(""));
+	show_skip(&format!("{name}: {}", errors.lines().last().unwrap_or("")));
 	None
 }
 
